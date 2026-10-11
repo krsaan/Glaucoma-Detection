@@ -1,45 +1,15 @@
-"""
-glaucoma_refuge_saturation.py
-
-Trains ResNet18, ResNet50, EfficientNet-B0, and MobileNetV3 for binary
-glaucoma detection on the REFUGE fundus-photo dataset, evaluating on the
-validation set after EVERY epoch (not just at the end). One run with a
-generous --epochs ceiling gives you the full accuracy/AUC-vs-epoch curve, so
-you can find the saturation point (where more training stops helping)
-without manually re-running the script at different epoch counts.
-
-Expected layout:
-  REFUGE/train/<images_subdir>/*.jpg   REFUGE/train/index.json
-  REFUGE/val/<images_subdir>/*.jpg     REFUGE/val/index.json
-  REFUGE/test/<images_subdir>/*.jpg    REFUGE/test/index.json   (unlabeled, excluded)
-  index.json: {"0": {"ImgName": ..., "Label": 0/1}, ...}
-
-Outputs (in --output_dir):
-  epoch_curve.csv        one row per (fold, model, device, epoch) — the learning curve
-  saturation_summary.csv per (model, device): best epoch, best AUC, and the
-                          earliest epoch reaching --saturation_tol of that best
-  classification_reports.txt   full report for the final epoch of each run
-
-Example:
-    python glaucoma_refuge_saturation.py --refuge_dir /path/to/REFUGE \\
-        --epochs 40 --batch_size 16 --cv_folds 5
-"""
-
 import argparse
 import json
 import os
 import time
 import warnings
-
 import numpy as np
 import pandas as pd
-
 import torch
 import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
 from torchvision import transforms, models
 from PIL import Image
-
 from sklearn.model_selection import train_test_split, StratifiedKFold
 from sklearn.metrics import (
     accuracy_score,
@@ -49,6 +19,7 @@ from sklearn.metrics import (
     classification_report,
 )
 
+# Data assembly
 def load_refuge_split(refuge_dir, split, index_path, images_subdir, require_label=True):
     candidates = [
         index_path,
@@ -90,6 +61,8 @@ def assemble_dataset(args):
     print(f"Loaded {before} labeled rows -> {len(full)} with images found on disk.")
     print(full["label"].value_counts().rename("count"))
     return full
+
+# Image loading with caching
 
 _RESIZED_IMAGE_CACHE = {}
 
@@ -144,19 +117,64 @@ def build_loaders(train_df, val_df, img_size, batch_size, num_workers):
     val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, **kwargs)
     return train_loader, val_loader
 
-def build_model(name):
+# Models
+
+_ACTIVATIONS = {
+    "relu": lambda: nn.ReLU(inplace=True),
+    "gelu": lambda: nn.GELU(),
+    "tanh": lambda: nn.Tanh(),
+    "leaky_relu": lambda: nn.LeakyReLU(0.1, inplace=True),
+}
+
+
+def _init_linear(layer, scheme):
+    # "default" leaves PyTorch's own nn.Linear init (kaiming_uniform) untouched —
+    # this keeps build_model's default call identical to the pre-sweep behavior.
+    if scheme == "default":
+        return
+    if scheme == "xavier":
+        nn.init.xavier_uniform_(layer.weight)
+    elif scheme == "kaiming":
+        nn.init.kaiming_uniform_(layer.weight, nonlinearity="relu")
+    elif scheme == "normal":
+        nn.init.normal_(layer.weight, mean=0.0, std=0.01)
+    else:
+        raise ValueError(f"Unknown weight_init scheme: {scheme}")
+    nn.init.zeros_(layer.bias)
+
+
+def _make_head(in_features, dropout_rate, dense_size, activation, weight_init):
+    # No dense_size and no dropout requested -> the ORIGINAL single-linear head,
+    # unchanged from before the hyperparameter sweep was added.
+    if dense_size is None and dropout_rate == 0.0:
+        fc = nn.Linear(in_features, 1)
+        _init_linear(fc, weight_init)
+        return fc
+
+    hidden = dense_size or 128
+    fc1 = nn.Linear(in_features, hidden)
+    fc2 = nn.Linear(hidden, 1)
+    _init_linear(fc1, weight_init)
+    _init_linear(fc2, weight_init)
+    return nn.Sequential(fc1, _ACTIVATIONS[activation](), nn.Dropout(dropout_rate), fc2)
+
+
+def build_model(name, dropout_rate=0.0, dense_size=None, activation="relu", weight_init="default"):
+    def head(in_features):
+        return _make_head(in_features, dropout_rate, dense_size, activation, weight_init)
+
     if name == "ResNet18":
         m = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
-        m.fc = nn.Linear(m.fc.in_features, 1)
+        m.fc = head(m.fc.in_features)
     elif name == "ResNet50":
         m = models.resnet50(weights=models.ResNet50_Weights.DEFAULT)
-        m.fc = nn.Linear(m.fc.in_features, 1)
+        m.fc = head(m.fc.in_features)
     elif name == "EfficientNet-B0":
         m = models.efficientnet_b0(weights=models.EfficientNet_B0_Weights.DEFAULT)
-        m.classifier[1] = nn.Linear(m.classifier[1].in_features, 1)
+        m.classifier[1] = head(m.classifier[1].in_features)
     elif name == "MobileNetV3":
         m = models.mobilenet_v3_small(weights=models.MobileNet_V3_Small_Weights.DEFAULT)
-        m.classifier[3] = nn.Linear(m.classifier[3].in_features, 1)
+        m.classifier[3] = head(m.classifier[3].in_features)
     else:
         raise ValueError(f"Unknown model name: {name}")
     return m
@@ -188,9 +206,16 @@ def evaluate(model, val_loader, device, criterion=None):
         "labels": all_labels, "preds": preds,
     }
 
-def run_with_curve(model_name, train_loader, val_loader, device_str, epochs, lr=1e-4, pos_weight=None):
+
+# Train while evaluating after every epoch — this is the learning curve
+
+def run_with_curve(model_name, train_loader, val_loader, device_str, epochs, lr=1e-4, pos_weight=None,
+                    dropout_rate=0.0, dense_size=None, activation="relu", weight_init="default"):
     device = torch.device(device_str)
-    model = build_model(model_name).to(device, memory_format=torch.channels_last)
+    model = build_model(
+        model_name, dropout_rate=dropout_rate, dense_size=dense_size,
+        activation=activation, weight_init=weight_init,
+    ).to(device, memory_format=torch.channels_last)
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     pw = torch.tensor([pos_weight], device=device) if pos_weight else None
     criterion = nn.BCEWithLogitsLoss(pos_weight=pw)
@@ -230,6 +255,8 @@ def run_with_curve(model_name, train_loader, val_loader, device_str, epochs, lr=
     final_cm = confusion_matrix(metrics["labels"], metrics["preds"])
     return curve, final_report, final_cm
 
+# One (fold, model, device) cell: run the full curve, log every epoch
+
 def train_and_log_one(args, model_name, device_str, fold_i, train_loader, val_loader, pos_weight, n_fold):
     print(f"\nTraining {model_name} on {device_str.upper()} (fold {fold_i}) for up to {args.epochs} epochs"
           + (f" | pos_weight={pos_weight:.2f}" if pos_weight else "") + "...")
@@ -265,14 +292,21 @@ def train_and_log_one(args, model_name, device_str, fold_i, train_loader, val_lo
     report_text = f"Fold {fold_i} | {model_name} | {device_str.upper()} (epoch {curve[-1]['epoch']})\n{report}\n"
     return rows, report_text
 
-def summarize_saturation(curve_df, tol):
+
+# Saturation analysis
+
+def summarize_saturation(curve_df, tol, group_cols=("Model", "Device")):
+    """Per group (default: each Model/Device pair; the hyperparameter sweep passes
+    a wider group_cols so saturation is also broken out by hyperparameter/value),
+    find the best epoch/AUC and the earliest epoch within `tol` AUC of that best."""
+    group_cols = list(group_cols)
     ok = curve_df[curve_df["Status"] == "OK"]
     if not len(ok):
         return pd.DataFrame()
 
-    per_epoch = ok.groupby(["Model", "Device", "Epoch"])["ROC-AUC"].mean().reset_index()
+    per_epoch = ok.groupby(group_cols + ["Epoch"])["ROC-AUC"].mean().reset_index()
     rows = []
-    for (model_name, device), grp in per_epoch.groupby(["Model", "Device"]):
+    for key, grp in per_epoch.groupby(group_cols):
         grp = grp.sort_values("Epoch")
         best_idx = grp["ROC-AUC"].idxmax()
         best_epoch = int(grp.loc[best_idx, "Epoch"])
@@ -280,13 +314,123 @@ def summarize_saturation(curve_df, tol):
         threshold = best_auc - tol
         saturating = grp[grp["ROC-AUC"] >= threshold]
         saturation_epoch = int(saturating["Epoch"].min())
-        rows.append({
-            "Model": model_name, "Device": device,
+        key_tuple = key if isinstance(key, tuple) else (key,)
+        row = dict(zip(group_cols, key_tuple))
+        row.update({
             "BestEpoch": best_epoch, "BestAUC": round(best_auc, 4),
             "SaturationEpoch": saturation_epoch,
-            f"AUC@SaturationEpoch": round(grp.loc[grp["Epoch"] == saturation_epoch, "ROC-AUC"].iloc[0], 4),
+            "AUC@SaturationEpoch": round(grp.loc[grp["Epoch"] == saturation_epoch, "ROC-AUC"].iloc[0], 4),
         })
-    return pd.DataFrame(rows).sort_values(["Model", "Device"])
+        rows.append(row)
+    return pd.DataFrame(rows).sort_values(group_cols)
+
+
+
+# Hyperparameter sensitivity sweep (one hyperparameter at a time)
+
+HPARAM_BASELINE = {
+    "lr": 1e-4,
+    "batch_size": 16,
+    "dropout_rate": 0.2,
+    "dense_size": 128,
+    "activation": "relu",
+    "weight_init": "default",
+}
+
+HPARAM_GRID = {
+    "lr": [1e-5, 1e-4, 1e-3, 1e-2],
+    "batch_size": [8, 16, 32, 64],
+    "dropout_rate": [0.0, 0.2, 0.5, 0.7],
+    "dense_size": [64, 128, 256, 512],
+    "activation": ["relu", "gelu", "tanh", "leaky_relu"],
+    "weight_init": ["default", "xavier", "kaiming", "normal"],
+}
+
+
+def run_hparam_sweep(args, full_df):
+    devices = get_devices()
+    n_cells = sum(len(v) for v in HPARAM_GRID.values()) * len(args.models) * len(devices)
+    print(f"\nHyperparameter sweep: models={args.models}  devices={[d.upper() for d in devices]}  "
+          f"epoch ceiling={args.hparam_epochs}  baseline={HPARAM_BASELINE}")
+    print(f"Total cells to train: {n_cells} (hyperparameter values x models x devices)\n")
+
+    train_df, val_df = train_test_split(
+        full_df, test_size=args.hparam_test_size, stratify=full_df["label"], random_state=args.seed
+    )
+    train_df, val_df = train_df.reset_index(drop=True), val_df.reset_index(drop=True)
+
+    pos_weight = None
+    if args.pos_weight == "auto":
+        n_pos = int(train_df["label"].sum())
+        n_neg = len(train_df) - n_pos
+        pos_weight = (n_neg / n_pos) if n_pos else None
+
+    rows = []
+    curve_csv = os.path.join(args.output_dir, "hparam_epoch_curve.csv")
+    sat_csv = os.path.join(args.output_dir, "hparam_saturation_summary.csv")
+
+    for hparam, values in HPARAM_GRID.items():
+        for value in values:
+            config = dict(HPARAM_BASELINE)
+            config[hparam] = value
+            is_baseline = value == HPARAM_BASELINE[hparam]
+
+            train_loader, val_loader = build_loaders(
+                train_df, val_df, args.img_size, config["batch_size"], args.num_workers
+            )
+
+            for model_name in args.models:
+                for device_str in devices:
+                    print(f"[hparam sweep] {hparam}={value} | {model_name} / {device_str.upper()} "
+                          f"(rest at baseline)...")
+                    try:
+                        curve, report, cm = run_with_curve(
+                            model_name, train_loader, val_loader, device_str, args.hparam_epochs,
+                            lr=config["lr"], pos_weight=pos_weight,
+                            dropout_rate=config["dropout_rate"], dense_size=config["dense_size"],
+                            activation=config["activation"], weight_init=config["weight_init"],
+                        )
+                        for pt in curve:
+                            rows.append({
+                                "Hyperparameter": hparam, "Value": value, "IsBaseline": is_baseline,
+                                "Model": model_name, "Device": device_str.upper(),
+                                "Epoch": pt["epoch"],
+                                "Accuracy": round(pt["accuracy"], 4),
+                                "ROC-AUC": round(pt["roc_auc"], 4),
+                                "Precision": round(pt["precision"], 4),
+                                "Recall": round(pt["recall"], 4),
+                                "F1": round(pt["f1"], 4),
+                                "CumulativeTime(s)": round(pt["cumulative_time_s"], 1),
+                                "Status": "OK",
+                            })
+                        best = max(curve, key=lambda p: p["roc_auc"])
+                        print(f"  -> best epoch {best['epoch']}  ROC-AUC={best['roc_auc']:.4f}  "
+                              f"(final epoch {curve[-1]['epoch']}: ROC-AUC={curve[-1]['roc_auc']:.4f})")
+                    except Exception as e:
+                        print(f"  !! FAILED: {hparam}={value} | {model_name}/{device_str.upper()}: {e}")
+                        rows.append({
+                            "Hyperparameter": hparam, "Value": value, "IsBaseline": is_baseline,
+                            "Model": model_name, "Device": device_str.upper(),
+                            "Epoch": None, "Status": f"ERROR: {e}",
+                        })
+
+                    if device_str == "cuda":
+                        torch.cuda.empty_cache()
+
+                    pd.DataFrame(rows).to_csv(curve_csv, index=False)
+
+    curve_df = pd.DataFrame(rows)
+    sat_df = summarize_saturation(
+        curve_df, args.saturation_tol, group_cols=["Hyperparameter", "Value", "Model", "Device"]
+    )
+    sat_df.to_csv(sat_csv, index=False)
+
+    print(f"\nSaved: {curve_csv}")
+    print(f"Saved: {sat_csv}")
+    return curve_df, sat_df
+
+
+# Orchestration
 
 def get_devices():
     devices = ["cpu"]
@@ -331,6 +475,21 @@ def main():
                               "'saturated' — the earliest such epoch is reported as the suggested "
                               "epoch count.")
 
+    parser.add_argument("--hparam_sweep", action="store_true",
+                         help="Run a one-at-a-time hyperparameter sensitivity sweep "
+                              "(lr, batch size, dropout rate, dense-layer size, activation, "
+                              "weight init) across all --models and both CPU/CUDA, instead of "
+                              "the main saturation study.")
+    parser.add_argument("--hparam_epochs", type=int, default=40,
+                         help="Epoch ceiling per (hyperparameter value, model, device) cell. "
+                              "Validation runs after every epoch same as the main study, so each "
+                              "cell's own saturation point can be read off, not just its final-epoch "
+                              "score. Lower this if the full sweep (hyperparameter values x models x "
+                              "devices) is too slow to run at the full ceiling.")
+    parser.add_argument("--hparam_test_size", type=float, default=0.2,
+                         help="Single stratified train/val split reused across the whole sweep "
+                              "(no cross-validation folds here — the grid is already large).")
+
     parser.add_argument("--output_dir", default="./refuge_saturation_results")
     args = parser.parse_args()
 
@@ -347,6 +506,11 @@ def main():
         torch.backends.cudnn.benchmark = True
 
     full_df = assemble_dataset(args)
+
+    if args.hparam_sweep:
+        run_hparam_sweep(args, full_df)
+        return
+
     devices = get_devices()
 
     if args.cv_folds <= 1:
@@ -403,6 +567,7 @@ def main():
     print(f"\nSaved: {curve_csv}")
     print(f"Saved: {sat_csv}")
     print(f"Saved: {reports_txt}")
+
 
 if __name__ == "__main__":
     main()
